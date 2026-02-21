@@ -2,7 +2,7 @@
 
 ## track — A File-Watching Command Runner with TUI
 
-**Version:** 1.0  
+**Version:** 1.1  
 **Date:** 2026-02-21  
 **Based on:** [trackit](https://hackage.haskell.org/package/trackit) by Emil Axelsson (Haskell, BSD-3-Clause)  
 **Target Language:** Rust
@@ -89,6 +89,7 @@ The application shall accept the following command-line options:
 | `--watch-tree` | `-t` | `Vec<PathBuf>` | `[]` | Directory tree to watch recursively. Repeatable. |
 | `--command` | `-c` | `Option<String>` | `None` | Shell command to execute. |
 | `--exclude` | `-x` | `Vec<String>` | `[]` | Glob pattern(s) to exclude from watch events. Repeatable. |
+| `--ext` | `-e` | `Vec<String>` | `[]` | Only trigger on files with this extension (without dot). Repeatable. Case-insensitive. |
 | `--follow-tail` | `-f` | `bool` | `false` | Auto-scroll to output tail on each update. |
 | `--show-running` | `-r` | `bool` | `false` | Display "running.." indicator while command executes. |
 | `--incremental` | `-i` | `bool` | `false` | Stream output line-by-line as produced. Implies `--show-running`. |
@@ -129,12 +130,34 @@ The user may specify any combination and number of `--watch-dir` and `--watch-tr
 
 When `--exclude` patterns are provided:
 
-1. On each file event, compute the relative path of the changed file against the watch base directory.
-2. If the relative path escapes the base (starts with `../`), use the absolute path instead.
-3. Match the path against all compiled glob patterns.
-4. If any pattern matches, suppress the event (do not trigger a command re-run).
+1. On each file event, match the full path against all compiled glob patterns.
+2. Additionally, match each individual **path component** against the patterns (e.g., a pattern `.git` matches any path containing a `.git` component).
+3. If any pattern matches, suppress the event (do not trigger a command re-run).
 
-#### FR-3.2.6 Debounce (Stabilization)
+#### FR-3.2.6 Default `.git` Exclusion
+
+The `.git` directory shall **always** be excluded from triggering events, even without explicit `--exclude` flags. This prevents commands that interact with git (e.g., `git status`) from creating infinite re-trigger loops where `.git` writes reset the stabilization timer.
+
+#### FR-3.2.7 Automatic `.gitignore` Loading
+
+On startup, the application shall parse `.gitignore` files from:
+
+1. Each watched directory.
+2. The current working directory.
+
+Patterns from `.gitignore` are added to the exclusion list. Comment lines (`#`), empty lines, and negation patterns (`!`) are skipped. Leading `/` (root-relative) and trailing `/` (directory indicator) are stripped. Each pattern also generates a recursive variant (`pattern/**`).
+
+#### FR-3.2.8 Extension Include Filter
+
+When `--ext` flags are provided:
+
+1. Only file events whose file extension matches one of the specified extensions shall trigger a command re-run.
+2. Files with no extension are ignored.
+3. Matching is case-insensitive.
+4. Extensions are specified without the leading dot (e.g., `-e rs -e toml`), though a leading dot is stripped if provided.
+5. When no `--ext` flags are given, all files trigger as before (no filtering).
+
+#### FR-3.2.9 Debounce (Stabilization)
 
 After the **last** file system event, the application shall wait for the stabilization period (default: 200ms) before triggering a command re-run. This ensures rapid sequences of changes (e.g., `git checkout`) produce only one re-run.
 
@@ -193,10 +216,20 @@ The TUI shall parse and render the following ANSI SGR escape codes from command 
 | Code | Effect |
 |---|---|
 | `0` | Reset all attributes |
-| `1` | Bold |
-| `30`-`37` | Foreground color (black, red, green, yellow, blue, magenta, cyan, white) |
+| `1`, `2`, `3`, `4`, `7`, `8`, `9` | Bold, dim, italic, underline, reverse, hidden, strikethrough |
+| `22`-`29` | Remove corresponding modifiers |
+| `30`-`37` | Standard foreground colors |
+| `39` | Default foreground |
+| `40`-`47` | Standard background colors |
+| `49` | Default background |
+| `90`-`97` | Bright foreground colors |
+| `100`-`107` | Bright background colors |
+| `38;5;N` | 256-color foreground |
+| `48;5;N` | 256-color background |
+| `38;2;R;G;B` | Truecolor (24-bit) foreground |
+| `48;2;R;G;B` | Truecolor (24-bit) background |
 
-Unrecognized SGR codes shall be treated as a reset. Compound codes (e.g., `\e[1;32m`) shall be supported.
+Unrecognized SGR codes are silently ignored (not treated as reset). Compound codes (e.g., `\e[1;32m`) are supported. Style state is carried across consecutive escape sequences within a line, so `\e[1m\e[31m` correctly produces bold red text.
 
 #### FR-3.4.4 Tab Handling
 
@@ -325,7 +358,8 @@ struct Options {
     show_running: bool,
     incremental: bool,
     stabilization: Duration,  // default: 200ms
-    exclude_patterns: Vec<String>,
+    exclude_patterns: Vec<String>,  // includes .git, .gitignore patterns, and user -x flags
+    include_extensions: Vec<String>,  // empty = all files; non-empty = filter by extension
     debug: bool,
 }
 ```
@@ -372,7 +406,7 @@ enum TrackEvent {
 
 ```rust
 struct Segment {
-    /// Terminal style attributes (color, bold)
+    /// Terminal style attributes (fg/bg color, bold, dim, italic, underline, etc.)
     style: Style,
     /// The text content of this segment
     content: String,
@@ -400,29 +434,34 @@ struct Segment {
 
 | Component | Thread | Communication |
 |---|---|---|
-| File watcher | OS threads (managed by `notify` crate) | Writes latest event to shared state |
-| Worker thread | Dedicated spawned thread | Reads shared state; sends `TrackEvent` via channel |
+| File watcher | OS threads (managed by `notify` crate) | Sets atomic flag on relevant events |
+| Worker thread | Dedicated spawned thread | Polls atomic flags; sends `TrackEvent` via channel |
 | TUI main loop | Main thread | Receives `TrackEvent` from channel; handles keyboard input |
 
-**Shared state channels:**
+**Shared state:**
 
-- `last_fs_event`: Shared mutable state (e.g., `Arc<Mutex<Option<FileEvent>>>`) storing the most recent file system event and its timestamp.
-- `update_request`: Shared mutable state (e.g., `Arc<Mutex<Option<()>>>`) for manual re-run requests from the TUI.
-- `event_sender` / `event_receiver`: Bounded channel (capacity 1) carrying `TrackEvent` from worker to TUI. Capacity-1 provides natural back-pressure.
+- `fs_changed`: `Arc<AtomicBool>` — set by the watcher callback when a non-excluded file event occurs. The worker polls and clears it. Using atomics instead of `Mutex` eliminates lock contention when the watcher fires at high frequency (e.g., `.git` event floods on macOS FSEvents).
+- `update_request`: `Arc<AtomicBool>` — set by the TUI on Space key; cleared by the worker.
+- `event_sender` / `event_receiver`: Unbounded `mpsc::channel` carrying `TrackEvent` from worker to TUI. An unbounded channel prevents the worker from blocking on send while the TUI is in its poll/draw cycle.
 
 ### 6.3 Worker Loop Algorithm
 
 ```
-loop (poll interval = max(10ms, stabilization / 5)):
-    if manual_update_request.is_some():
-        clear manual_update_request
-        clear last_fs_event
+last_change_time = None
+
+loop (poll interval = 10ms):
+    if update_request.swap(false):           # Manual re-run (Space)
+        last_change_time = None
+        fs_changed.store(false)
         run_command() -> send events to TUI
-    else if last_fs_event.is_some() AND elapsed >= stabilization:
-        clear last_fs_event
+        continue
+
+    if fs_changed.swap(false):               # New filesystem change
+        last_change_time = now()             # Reset stabilization timer
+
+    if last_change_time is Some(t) AND t.elapsed() >= stabilization:
+        last_change_time = None
         run_command() -> send events to TUI
-    else:
-        sleep(poll_interval)
 ```
 
 ### 6.4 ANSI Parsing Pipeline
@@ -431,11 +470,12 @@ loop (poll interval = max(10ms, stabilization / 5)):
 Raw output line
   -> Convert tabs to 8 spaces
   -> Split on ESC[ sequences
-  -> Parse SGR codes into Style attributes
+  -> Parse SGR codes (including 256-color and truecolor sub-sequences)
+  -> Carry style state across consecutive escape sequences
   -> Produce Vec<Segment>
 ```
 
-The parser must support correct horizontal panning: `take_segments(n)` and `drop_segments(n)` operations that split on character boundaries while preserving active style attributes across the split.
+The parser supports correct horizontal panning: `take_segments(n)` and `drop_segments(n)` operations that split on character boundaries while preserving active style attributes across the split. Style state is accumulated across escape sequences within a line, so split sequences like `\e[1m\e[31m` produce the correct combined style.
 
 ---
 
@@ -449,7 +489,7 @@ The parser must support correct horizontal panning: `take_segments(n)` and `drop
 | `Glob` | `glob` | Glob pattern matching |
 | `optparse-generic` | `clap` (derive) | CLI argument parsing |
 | `process` / `process-extras` | `std::process` | Command spawning and output capture |
-| `stm` (TVars) | `std::sync` (Arc, Mutex) + `crossbeam-channel` or `std::sync::mpsc` | Concurrency primitives |
+| `stm` (TVars) | `std::sync` (Arc, AtomicBool) + `std::sync::mpsc` | Concurrency primitives |
 | `text` | `String` / standard library | Text handling |
 | `time` | `std::time` | Timing and duration |
 
@@ -528,6 +568,11 @@ The original `trackit` has no tests. This reimplementation should include:
 | AC-13 | Multiple `--watch-dir` and `--watch-tree` flags work together. |
 | AC-14 | Running with no `--command` prints a helpful message and exits. |
 | AC-15 | `--version` prints the version and exits. |
+| AC-16 | `.git` directory changes never trigger command re-runs, even without explicit `--exclude`. |
+| AC-17 | Patterns from `.gitignore` are automatically excluded from watch events. |
+| AC-18 | `--ext rs --ext toml` only triggers on `.rs` and `.toml` file changes. |
+| AC-19 | 256-color and truecolor ANSI output renders correctly in the TUI. |
+| AC-20 | Pressing `Space` immediately re-runs the command (no deadlock or delay). |
 
 ---
 
@@ -538,13 +583,11 @@ The original `trackit` has no tests. This reimplementation should include:
 - Windows support (stretch goal for future version).
 - Persistent state or logging to disk.
 - Custom color themes or user-defined key bindings.
-- 256-color or truecolor ANSI support (8 standard colors + bold only, matching original).
 
 ---
 
 ## 12. Future Considerations
 
-- **Extended ANSI support:** 256-color, truecolor (24-bit), italic, underline, dim, reverse.
 - **Regex-based exclusion:** In addition to glob patterns.
 - **Multiple commands:** Run and display output from multiple commands in split panes.
 - **Configuration file:** TOML/YAML config for default options.
