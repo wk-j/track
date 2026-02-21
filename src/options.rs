@@ -35,6 +35,19 @@ impl Options {
         let stab_ms = cli.stabilization.unwrap_or(200);
         let show_running = cli.show_running || cli.incremental;
 
+        // Always exclude .git directory to prevent the command itself
+        // (e.g. `git status`) from triggering an infinite re-trigger loop
+        // where .git writes keep resetting the stabilization timer.
+        let mut exclude = cli.exclude;
+        let default_excludes = [".git"];
+        for pat in default_excludes {
+            let full = format!("{}/**", pat);
+            if !exclude.iter().any(|e| e == pat || e == &full) {
+                exclude.push(full);
+                exclude.push(pat.to_string());
+            }
+        }
+
         Options {
             watch_dirs,
             command: cli.command,
@@ -42,7 +55,7 @@ impl Options {
             show_running,
             incremental: cli.incremental,
             stabilization: Duration::from_millis(stab_ms),
-            exclude_patterns: cli.exclude,
+            exclude_patterns: exclude,
             debug: cli.debug,
         }
     }
