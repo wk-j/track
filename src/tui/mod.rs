@@ -3,8 +3,9 @@ pub mod render;
 pub mod state;
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
@@ -26,7 +27,7 @@ use self::state::AppState;
 pub fn run(
     opts: &Options,
     event_rx: Receiver<TrackEvent>,
-    update_request: Arc<Mutex<bool>>,
+    update_request: Arc<AtomicBool>,
 ) -> io::Result<()> {
     // Setup terminal
     enable_raw_mode()?;
@@ -71,9 +72,7 @@ pub fn run(
                     match handle_key(key, &mut state, vw, vh) {
                         Action::Quit => break,
                         Action::ManualUpdate => {
-                            if let Ok(mut req) = update_request.lock() {
-                                *req = true;
-                            }
+                            update_request.store(true, Ordering::Release);
                         }
                         Action::Handled | Action::Ignored => {}
                     }

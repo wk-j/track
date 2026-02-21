@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,6 +22,39 @@ pub struct Options {
     pub debug: bool,
 }
 
+/// Parse a .gitignore file and return glob patterns suitable for exclusion.
+fn parse_gitignore(path: &std::path::Path) -> Vec<String> {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut patterns = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Skip empty lines and comments
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Skip negation patterns (we can't un-exclude)
+        if trimmed.starts_with('!') {
+            continue;
+        }
+
+        let pat = trimmed.to_string();
+        // Strip leading slash (means repo-root-relative, but we treat all as relative)
+        let pat = pat.strip_prefix('/').unwrap_or(&pat).to_string();
+        // Strip trailing slash (directory indicator, we match both ways)
+        let pat = pat.strip_suffix('/').unwrap_or(&pat).to_string();
+
+        patterns.push(pat.clone());
+        // Also add a recursive variant so "target" matches "target/debug/foo"
+        patterns.push(format!("{}/**", pat));
+    }
+
+    patterns
+}
+
 impl Options {
     pub fn from_cli(cli: Cli) -> Self {
         let mut watch_dirs: Vec<(PathBuf, WatchDepth)> = Vec::new();
@@ -35,17 +69,28 @@ impl Options {
         let stab_ms = cli.stabilization.unwrap_or(200);
         let show_running = cli.show_running || cli.incremental;
 
-        // Always exclude .git directory to prevent the command itself
-        // (e.g. `git status`) from triggering an infinite re-trigger loop
-        // where .git writes keep resetting the stabilization timer.
         let mut exclude = cli.exclude;
+
+        // Always exclude .git
         let default_excludes = [".git"];
         for pat in default_excludes {
-            let full = format!("{}/**", pat);
-            if !exclude.iter().any(|e| e == pat || e == &full) {
-                exclude.push(full);
+            if !exclude.iter().any(|e| e == pat) {
                 exclude.push(pat.to_string());
+                exclude.push(format!("{}/**", pat));
             }
+        }
+
+        // Load .gitignore patterns from each watched directory
+        for (dir, _) in &watch_dirs {
+            let gitignore = dir.join(".gitignore");
+            if gitignore.exists() {
+                exclude.extend(parse_gitignore(&gitignore));
+            }
+        }
+        // Also check cwd
+        let cwd_gitignore = PathBuf::from(".gitignore");
+        if cwd_gitignore.exists() {
+            exclude.extend(parse_gitignore(&cwd_gitignore));
         }
 
         Options {

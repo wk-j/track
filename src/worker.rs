@@ -1,13 +1,13 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::event::TrackEvent;
 use crate::options::Options;
-use crate::watcher::FsEvent;
 
 /// Run the command (eager mode) and return all output lines.
 fn run_cmd(command: &str) -> Vec<String> {
@@ -28,7 +28,7 @@ fn run_cmd(command: &str) -> Vec<String> {
 }
 
 /// Run the command incrementally, sending each line as it's produced.
-fn run_cmd_incremental(command: &str, sender: &SyncSender<TrackEvent>) {
+fn run_cmd_incremental(command: &str, sender: &Sender<TrackEvent>) {
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
@@ -60,7 +60,7 @@ fn run_cmd_incremental(command: &str, sender: &SyncSender<TrackEvent>) {
 }
 
 /// Run the command and feed the output to the TUI via the event sender.
-fn updater(opts: &Options, sender: &SyncSender<TrackEvent>) {
+fn updater(opts: &Options, sender: &Sender<TrackEvent>) {
     match &opts.command {
         None => {
             let help = vec![
@@ -92,49 +92,40 @@ fn updater(opts: &Options, sender: &SyncSender<TrackEvent>) {
 /// running the command when appropriate.
 pub fn spawn_worker(
     opts: Options,
-    last_fs_event: Arc<Mutex<Option<FsEvent>>>,
-    update_request: Arc<Mutex<bool>>,
-    sender: SyncSender<TrackEvent>,
+    fs_changed: Arc<AtomicBool>,
+    update_request: Arc<AtomicBool>,
+    sender: Sender<TrackEvent>,
 ) -> thread::JoinHandle<()> {
     let stabilization = opts.stabilization;
-    let loop_period = Duration::from_millis(10).max(stabilization / 5);
+    let poll_interval = Duration::from_millis(10);
 
     thread::spawn(move || {
+        // Track when we last saw a filesystem change for stabilization
+        let mut last_change_time: Option<Instant> = None;
+
         loop {
-            thread::sleep(loop_period);
+            thread::sleep(poll_interval);
 
-            let should_act = {
-                let mut upd = update_request.lock().unwrap();
-                if *upd {
-                    // Manual update request takes priority
-                    *upd = false;
-                    if let Ok(mut ev) = last_fs_event.lock() {
-                        *ev = None;
-                    }
-                    true
-                } else {
-                    let mut ev = last_fs_event.lock().unwrap();
-                    match &*ev {
-                        Some(fs_ev) => {
-                            let elapsed = Instant::now().duration_since(fs_ev.time);
-                            if elapsed >= stabilization {
-                                *ev = None;
-                                drop(ev);
-                                if let Ok(mut u) = update_request.lock() {
-                                    *u = false;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        None => false,
-                    }
-                }
-            };
-
-            if should_act {
+            // Check for manual update request (Space key)
+            if update_request.swap(false, Ordering::AcqRel) {
+                last_change_time = None;
+                fs_changed.store(false, Ordering::Release);
                 updater(&opts, &sender);
+                continue;
+            }
+
+            // Check for filesystem changes
+            if fs_changed.swap(false, Ordering::AcqRel) {
+                // New change detected — record/reset the stabilization timer
+                last_change_time = Some(Instant::now());
+            }
+
+            // If we have a pending change, check if stabilization period has elapsed
+            if let Some(t) = last_change_time {
+                if t.elapsed() >= stabilization {
+                    last_change_time = None;
+                    updater(&opts, &sender);
+                }
             }
         }
     })

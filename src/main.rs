@@ -6,8 +6,9 @@ mod tui;
 mod watcher;
 mod worker;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use clap::Parser;
 
@@ -20,26 +21,21 @@ fn main() {
     let cli = Cli::parse();
     let opts = Options::from_cli(cli);
 
-    // If no command and no watch dirs, just show help text in the TUI
-    // (the worker/updater handles the "no command" case)
+    // Unbounded channel so the worker never blocks waiting for the TUI to drain.
+    let (event_tx, event_rx) = mpsc::channel();
 
-    // Bounded channel (capacity 1) for back-pressure between worker and TUI
-    let (event_tx, event_rx) = mpsc::sync_channel(1);
-
-    // Shared state: manual update request (initially true to trigger first run)
-    let update_request = Arc::new(Mutex::new(true));
+    // Manual update request (initially true to trigger first run)
+    let update_request = Arc::new(AtomicBool::new(true));
 
     // Set up file watchers
-    let (_watcher, last_fs_event) = match setup_watchers(&opts) {
+    let (_watcher, fs_changed) = match setup_watchers(&opts) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("Error setting up file watchers: {}", e);
             // Still run with no watchers — user can use Space for manual updates
-            let dummy_state = Arc::new(Mutex::new(None));
-            // Create a dummy watcher situation
             (
                 notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap(),
-                dummy_state,
+                Arc::new(AtomicBool::new(false)),
             )
         }
     };
@@ -47,7 +43,7 @@ fn main() {
     // Spawn the worker thread
     let worker_handle = spawn_worker(
         opts.clone(),
-        Arc::clone(&last_fs_event),
+        Arc::clone(&fs_changed),
         Arc::clone(&update_request),
         event_tx,
     );
