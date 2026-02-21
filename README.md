@@ -22,6 +22,7 @@ track -c <COMMAND> [-d <DIR>...] [-t <DIR>...]
 | `-d <DIR>` | Watch a directory (non-recursive, repeatable) |
 | `-t <DIR>` | Watch a directory tree (recursive, repeatable) |
 | `-x <PAT>` | Glob pattern to exclude (repeatable) |
+| `-e <EXT>` | Only trigger on this file extension (repeatable) |
 | `-f` | Follow tail of output |
 | `-r` | Show "running.." indicator |
 | `-i` | Incremental output (implies `-r`) |
@@ -34,6 +35,7 @@ track -c <COMMAND> [-d <DIR>...] [-t <DIR>...]
 track -t src -c "cargo build 2>&1"
 track -t src -x "*.log" -c "make test" -f
 track -d . -c "ls -la" -i
+track -t . -e rs -e toml -c "cargo test 2>&1"
 ```
 
 ## Keys

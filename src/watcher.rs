@@ -9,16 +9,12 @@ use notify::{
 
 use crate::options::{Options, WatchDepth};
 
-/// Determines whether a file event should be processed (not excluded by glob patterns).
-fn should_notify(event_path: &Path, exclude_globs: &[Pattern]) -> bool {
-    if exclude_globs.is_empty() {
-        return true;
-    }
-
+/// Determines whether a file event should be processed based on exclusion
+/// patterns and extension include filters.
+fn should_notify(event_path: &Path, exclude_globs: &[Pattern], include_exts: &[String]) -> bool {
     let path_str = event_path.to_string_lossy();
 
-    // Check each component of the path against patterns.
-    // Also check the full path.
+    // Check exclusion patterns
     for pat in exclude_globs {
         if pat.matches(&path_str) {
             return false;
@@ -28,6 +24,22 @@ fn should_notify(event_path: &Path, exclude_globs: &[Pattern]) -> bool {
             if pat.matches(component.as_os_str().to_string_lossy().as_ref()) {
                 return false;
             }
+        }
+    }
+
+    // If include extensions are specified, only allow matching files
+    if !include_exts.is_empty() {
+        match event_path.extension() {
+            Some(ext) => {
+                let ext_str = ext.to_string_lossy();
+                if !include_exts
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&ext_str))
+                {
+                    return false;
+                }
+            }
+            None => return false, // No extension — skip
         }
     }
 
@@ -47,6 +59,8 @@ pub fn setup_watchers(opts: &Options) -> NotifyResult<(RecommendedWatcher, Arc<A
         .filter_map(|p| Pattern::new(p).ok())
         .collect();
 
+    let include_exts = opts.include_extensions.clone();
+
     let mut watcher = notify::recommended_watcher(move |res: NotifyResult<Event>| {
         if let Ok(event) = res {
             // Only care about create/modify/remove events
@@ -55,13 +69,13 @@ pub fn setup_watchers(opts: &Options) -> NotifyResult<(RecommendedWatcher, Arc<A
                 _ => return,
             }
 
-            // Check all event paths against exclusion patterns
-            let dominated_by_exclude = event
+            // Check all event paths against filters
+            let dominated_by_filters = event
                 .paths
                 .iter()
-                .all(|path| !should_notify(path, &exclude_globs));
+                .all(|path| !should_notify(path, &exclude_globs, &include_exts));
 
-            if dominated_by_exclude {
+            if dominated_by_filters {
                 return;
             }
 

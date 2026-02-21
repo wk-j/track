@@ -24,6 +24,10 @@ pub struct Cli {
     #[arg(short = 'x', long = "exclude", value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
+    /// Only trigger on files with this extension (without dot). Repeatable.
+    #[arg(short = 'e', long = "ext", value_name = "EXT")]
+    pub ext: Vec<String>,
+
     /// Follow the tail of the generated output.
     #[arg(short = 'f', long = "follow-tail")]
     pub follow_tail: bool,

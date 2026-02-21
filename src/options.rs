@@ -19,6 +19,8 @@ pub struct Options {
     pub incremental: bool,
     pub stabilization: Duration,
     pub exclude_patterns: Vec<String>,
+    /// If non-empty, only trigger on files whose extension matches one of these.
+    pub include_extensions: Vec<String>,
     pub debug: bool,
 }
 
@@ -93,6 +95,13 @@ impl Options {
             exclude.extend(parse_gitignore(&cwd_gitignore));
         }
 
+        // Normalize extensions: strip leading dots if provided
+        let include_extensions: Vec<String> = cli
+            .ext
+            .iter()
+            .map(|e| e.strip_prefix('.').unwrap_or(e).to_string())
+            .collect();
+
         Options {
             watch_dirs,
             command: cli.command,
@@ -101,6 +110,7 @@ impl Options {
             incremental: cli.incremental,
             stabilization: Duration::from_millis(stab_ms),
             exclude_patterns: exclude,
+            include_extensions,
             debug: cli.debug,
         }
     }
